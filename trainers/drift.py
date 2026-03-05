@@ -170,9 +170,17 @@ class DriftTrainer(BaseTrainer):
         y_neg: torch.Tensor,
         temperature: float = 1.0,
     ) -> torch.Tensor:
-        # computing pairwise distnace
-        dist_pos = torch.cdist(x, y_pos, p=2)
-        dist_neg = torch.cdist(x, y_neg, p=2)
+        # Store original shape for reshaping output
+        original_shape = x.shape
+
+        # Flatten to [N, D] for distance computation
+        x_flat = x.view(x.shape[0], -1)
+        y_pos_flat = y_pos.view(y_pos.shape[0], -1)
+        y_neg_flat = y_neg.view(y_neg.shape[0], -1)
+
+        # computing pairwise distance
+        dist_pos = torch.cdist(x_flat, y_pos_flat, p=2)
+        dist_neg = torch.cdist(x_flat, y_neg_flat, p=2)
 
         # compute logits
         logits_pos = -dist_pos / temperature
@@ -193,9 +201,12 @@ class DriftTrainer(BaseTrainer):
         W_pos = A_pos * A_neg.sum(dim=1, keepdim=True)  # [N, N_pos]
         W_neg = A_neg * A_pos.sum(dim=1, keepdim=True)  # [N, N_neg]
 
-        drift_pos = W_pos @ y_pos  # [N_x, D]
-        drift_neg = W_neg @ y_neg  # [N_x, D]
+        drift_pos = W_pos @ y_pos_flat  # [N_x, D]
+        drift_neg = W_neg @ y_neg_flat  # [N_x, D]
 
         V = drift_pos - drift_neg  # [N_x, D]
+
+        # Reshape back to original shape
+        V = V.view(original_shape)
 
         return V

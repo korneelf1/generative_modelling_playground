@@ -158,6 +158,14 @@ class UNetGenerator(nn.Module):
 
         for i, mult in reversed(list(enumerate(channel_mults))):
             out_ch = base_channels * mult
+
+            # Create upsample FIRST using current ch (before blocks update it)
+            # Mirror the down_samples: last down block has Identity, so first up block should too
+            if i < len(channel_mults) - 1:
+                self.up_samples.append(nn.ConvTranspose2d(ch, ch, 4, stride=2, padding=1))
+            else:
+                self.up_samples.append(nn.Identity())
+
             block_list = nn.ModuleList()
             for j in range(n_res_blocks + 1):
                 skip_ch = channels_list.pop() if j == 0 else 0
@@ -166,10 +174,6 @@ class UNetGenerator(nn.Module):
                 if i in attention_levels:
                     block_list.append(AttentionBlock(ch))
             self.up_blocks.append(block_list)
-            if i > 0:
-                self.up_samples.append(nn.ConvTranspose2d(ch, ch, 4, stride=2, padding=1))
-            else:
-                self.up_samples.append(nn.Identity())
 
         # Output
         self.norm_out = nn.GroupNorm(8, ch)
@@ -286,8 +290,7 @@ def train_drift_mnist(
     batch_size: int = 128,
     lr: float = 1e-4,
     temperature: float = 0.1,
-    checkpoint_dir: str = "checkpoints",
-    visualize_every: int = 10,
+    checkpoint_dir: str = "mnist/drift",
     device: torch.device = None,
 ):
     """Train Drift model on MNIST."""
@@ -303,15 +306,10 @@ def train_drift_mnist(
     os.makedirs(checkpoint_dir, exist_ok=True)
 
     # Dataset (with labels for conditional generation)
-    dataset = MNISTDataset(train=True, normalize=True, flatten=False, return_labels=True)
+    dataset = MNISTDataset(train=True, normalize=False, flatten=False, return_labels=True)
     dataloader = DataLoader(dataset, batch_size=batch_size, shuffle=True, drop_last=True)
     print(f"Dataset: MNIST, {len(dataset)} samples")
     print(f"Image shape: {dataset.shape}")
-
-    # Get some real images for visualization
-    real_batch = next(iter(dataloader))
-    real_images = real_batch[0][:16].to(device)
-    real_labels = real_batch[1][:16].to(device)
 
     # Model
     model = UNetGenerator(
@@ -365,25 +363,31 @@ def train_drift_mnist(
         losses.append(avg_loss)
         print(f"Epoch {epoch+1}: Loss = {avg_loss:.4f}, LR = {scheduler.get_last_lr()[0]:.6f}")
 
-        # Visualize
-        if (epoch + 1) % visualize_every == 0:
-            visualize_samples(
-                trainer, real_images, epoch + 1,
-                save_path=os.path.join(checkpoint_dir, f"samples_epoch_{epoch+1}.png")
-            )
+        # Generate and save 10 samples (one per class) every epoch
+        model.eval()
+        with torch.no_grad():
+            sample_labels = torch.arange(10, device=device)
+            samples = trainer.sample((10, 1, 28, 28), labels=sample_labels, cfg_scale=2.0)
 
-        # Checkpoint
-        if (epoch + 1) % 20 == 0:
-            save_checkpoint(
-                model, optimizer, epoch + 1, losses,
-                os.path.join(checkpoint_dir, f"drift_mnist_epoch_{epoch+1}.pt")
-            )
+            fig, axes = plt.subplots(1, 10, figsize=(20, 2))
+            for i in range(10):
+                img = samples[i].cpu().numpy().squeeze()
+                img = (img + 1) / 2
+                img = np.clip(img, 0, 1)
+                axes[i].imshow(img, cmap='gray')
+                axes[i].axis('off')
+                axes[i].set_title(f'{i}')
+            plt.suptitle(f'Epoch {epoch+1}')
+            plt.tight_layout()
+            plt.savefig(os.path.join(checkpoint_dir, f"samples_epoch_{epoch+1}.png"), dpi=150)
+            plt.close()
+        model.train()
 
-    # Final checkpoint
-    save_checkpoint(
-        model, optimizer, n_epochs, losses,
-        os.path.join(checkpoint_dir, "drift_mnist_final.pt")
-    )
+        # Save checkpoint every epoch
+        save_checkpoint(
+            model, optimizer, epoch + 1, losses,
+            os.path.join(checkpoint_dir, f"checkpoint_epoch_{epoch+1}.pt")
+        )
 
     # Plot loss curve
     plt.figure(figsize=(10, 5))
@@ -393,7 +397,7 @@ def train_drift_mnist(
     plt.title('Drift MNIST Training Loss')
     plt.grid(True, alpha=0.3)
     plt.savefig(os.path.join(checkpoint_dir, 'loss_curve.png'), dpi=150)
-    plt.show()
+    plt.close()
 
     return trainer, losses
 
@@ -476,17 +480,16 @@ def benchmark_inference(trainer, n_runs: int = 10, n_samples: int = 100):
 def main():
     trainer, losses = train_drift_mnist(
         n_epochs=100,
-        batch_size=128,
+        batch_size=4,
         lr=1e-4,
         temperature=0.1,
-        checkpoint_dir="checkpoints/drift_mnist",
-        visualize_every=10,
+        checkpoint_dir="mnist/drift",
     )
 
     # Show CFG comparison
     visualize_cfg_comparison(
         trainer,
-        save_path="checkpoints/drift_mnist/cfg_comparison.png"
+        save_path="mnist/drift/cfg_comparison.png"
     )
 
     benchmark_inference(trainer, n_runs=10, n_samples=100)
